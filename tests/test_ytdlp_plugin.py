@@ -38,22 +38,34 @@ def test_ytdlp_finds_the_plugin_by_itself():
     assert "Extractor Plugins: musicbot (VKIE)" in header
 
 
-class TestDropNullSubFields:
+class TestTidy:
     def test_only_nulls_inside_subs(self, plugin):
         data = {"payload": ["0", [{"player": {"params": [{
             "subs": [{"title": None, "lang": "ru", "url": "u"}, {"title": "a.vtt", "lang": None}, "junk"], "poster": None}]}}]]}
-        assert plugin.drop_null_sub_fields(data) is data
+        assert plugin.tidy(data) is data
         assert data["payload"][1][0]["player"]["params"][0] == {"subs": [{"lang": "ru", "url": "u"}, {"title": "a.vtt"}], "poster": None}
 
     @pytest.mark.parametrize("data", [None, "x", 5, [], {}, {"subs": None}, {"subs": "x"}])
     def test_anything_else_is_untouched(self, plugin, data):
-        assert plugin.drop_null_sub_fields(data) == data
+        assert plugin.tidy(data) == data
+
+    @pytest.mark.parametrize("keys,kept", [
+        # ready-made files: one manifest is enough, the one with the sound
+        (["url240", "url1080", "hls", "hls_fmp4", "dash_sep", "dash_webm", "dash_webm_av1", "jpg"], ["url240", "url1080", "dash_sep", "jpg"]),
+        (["dash_sep", "hls"], ["dash_sep", "hls"]),                      # no files: every manifest may matter
+        (["url1080", "hls", "dash_webm"], ["url1080", "hls", "dash_webm"]),   # no manifest with the sound
+        (["url_x", "url", "dash_sep", "hls"], ["url_x", "url", "dash_sep", "hls"]),   # not a file of some height
+    ])
+    def test_spare_manifests(self, plugin, keys, kept):
+        params = {"player": {"params": [dict.fromkeys(keys, "https://x")]}}
+        assert list(plugin.tidy(params)["player"]["params"][0]) == kept
 
 
 PARAMS = {
     "md_title": "ОДИССЕЯ", "duration": 10358,
     "url480": "https://vkvd1.okcdn.ru/480.mp4", "url1080": "https://vkvd1.okcdn.ru/1080.mp4",
     "live_mp4": "https://vkvd1.okcdn.ru/live.mp4",
+    "dash_sep": "https://vkvd1.okcdn.ru/sep.mpd", "dash_webm": "https://vkvd1.okcdn.ru/webm.mpd", "hls": "https://vkvd1.okcdn.ru/v.m3u8",
     # what VK really sent for the video that used to crash
     "subs": [{"url": "https://vk6-11.vkuser.net/s1", "lang": "ru", "title": None, "is_auto": False},
              {"url": "https://vk6-11.vkuser.net/s2", "lang": "ru", "title": "Full (Jaskier)", "is_auto": False}],
@@ -68,16 +80,28 @@ PAGES = {
 @pytest.mark.parametrize("page", PAGES)
 def test_video_with_unnamed_subtitles(plugin, monkeypatch, page):
     url, body = PAGES[page]
-    monkeypatch.setattr(yt_dlp.extractor.common.InfoExtractor, "_download_webpage_handle",
-                        lambda self, url_or_request, video_id, *a, **k: (body, SimpleNamespace(url="https://vk.com/al_video.php")))
-    ie = yt_dlp.extractor.vk.VKIE(yt_dlp.YoutubeDL({"quiet": True}))
+    asked = []
+
+    def answer(self, url_or_request, video_id, *a, **k):
+        request = self._create_request(url_or_request)
+        asked.append((request.url.split("?")[0], request.extensions.get("timeout")))
+        return ("<broken" if "okcdn" in request.url else body), SimpleNamespace(url="https://vk.com/al_video.php")
+    monkeypatch.setattr(yt_dlp.extractor.common.InfoExtractor, "_download_webpage_handle", answer)
+    ie = yt_dlp.extractor.vk.VKIE(yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}))
     assert type(ie).__name__ == "_VKFixesIE"
     info = ie.extract(url)
     assert info["title"] == "ОДИССЕЯ" and info["duration"] == 10358
     assert [s["url"] for s in info["subtitles"]["ru"]] == ["https://vk6-11.vkuser.net/s1", "https://vk6-11.vkuser.net/s2"]
     options = {f["format_id"]: f.get("downloader_options") for f in info["formats"]}
     chunked = {"http_chunk_size": 10 * 1024 * 1024}
-    assert options == {"url480": chunked, "url1080": chunked, "live_mp4": None}
+    assert options == {"url480": chunked, "url1080": chunked, "live_mp4": None}      # though the manifest was unreadable
+    page_url = "https://vk.com/al_video.php" if page == "video" else "https://vk.com/video_ext.php"
+    assert asked == [(page_url, None), ("https://vkvd1.okcdn.ru/sep.mpd", plugin.MANIFEST_TIMEOUT)]
+
+
+def test_a_timeout_set_by_ytdlp_is_kept(plugin):
+    ie = yt_dlp.extractor.vk.VKIE(yt_dlp.YoutubeDL({"quiet": True}))
+    assert ie._create_request("https://vkvd1.okcdn.ru/x", extensions={"timeout": 60.0}).extensions["timeout"] == 60.0
 
 
 # ── an address that never answers ──────────────────────────────────────────
