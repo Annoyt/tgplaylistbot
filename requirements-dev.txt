@@ -2,7 +2,10 @@
 pytest==8.3.4
 pytest-asyncio==0.25.3
 pytest-mock==3.14.0
+pytest-cov==7.1.0
+mutmut==3.8.0   # mutation testing: mutmut run && mutmut results
 httpx==0.28.1
+yt-dlp==2026.12.12   # only for tests of ytdlp_plugins; the bot's own copy updates itself
 
 # Linting & Formatting
 ruff==0.9.1
