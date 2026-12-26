@@ -129,6 +129,7 @@ class TestGoogleShare:
 
     def test_no_query(self):
         assert r._google_search_query("https://www.google.com/search?hl=en") is None
+        assert r._google_search_query("https://x.com/?continue=https://google.com/search?q=a") is None     # not a consent page
 
     async def test_resolve_follows_redirect_chain(self, monkeypatch):
         def handler(request: httpx.Request):
@@ -171,6 +172,8 @@ class TestHandleLink:
         assert texts(status) == ["🎬 <b>Фильм &lt;1&gt;</b>\n33:03"]
         assert buttons(status) == ["1080p 1,1 ГБ", "720p 553 МБ", "🎧 MP3"]
         (token, link), = r._links.items()
+        kb = status.edit_text.await_args.kwargs["reply_markup"]
+        assert kb.inline_keyboard[0][0].callback_data == f"lvr:{token}:1080"
         assert link.url == "https://vkvideo.ru/video-1_2" and link.info is LONG and not link.busy
         assert status.edit_text.await_args.kwargs["parse_mode"] == "HTML"
 
@@ -228,12 +231,14 @@ class TestHandleLink:
 
 class TestInstagramHint:
     def test_without_cookies(self, tmp_settings):
-        assert "блокирует скачивание без авторизации" in r._why("https://www.instagram.com/reel/x", VideoError("Видео закрыто."))
+        text = r._why("https://www.instagram.com/reel/x", VideoError("Видео закрыто."))
+        assert text.startswith("❌ Instagram блокирует скачивание без авторизации.\n\nАдмину")
 
     def test_with_cookies(self, tmp_settings):
         tmp_settings.cookies_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_settings.cookies_path.write_text("x")
-        assert "даже с cookies" in r._why("https://www.instagram.com/reel/x", VideoError("Видео закрыто."))
+        text = r._why("https://www.instagram.com/reel/x", VideoError("Видео закрыто."))
+        assert text.startswith("❌ Не удалось скачать из Instagram даже с cookies.\n\nВозможные")
 
     def test_photo_post_is_not_a_cookie_problem(self, tmp_settings):
         assert r._why("https://www.instagram.com/p/x", VideoError(video.NOTHING_FOUND)) == f"❌ {video.NOTHING_FOUND}"
@@ -405,6 +410,16 @@ class TestReporter:
     def test_text(self, p, text):
         assert self.rep().text(p) == text
 
+    async def test_flood_limit_does_not_hold_up_the_download(self, monkeypatch):
+        monkeypatch.setattr(r.asyncio, "sleep", AsyncMock(side_effect=AssertionError("must not wait")))
+        msg = SimpleNamespace(edit_text=AsyncMock(side_effect=TelegramRetryAfter(method=None, message="", retry_after=99)))
+        await self.rep(msg)(Progress(1, 2, 0))
+        assert msg.edit_text.await_count == 1
+
+    @pytest.mark.parametrize("seconds,text", [(0, "~5 с"), (54, "~55 с"), (55, "~1 мин"), (89, "~1 мин"), (91, "~2 мин"), (3000, "~50 мин")])
+    def test_time_left(self, seconds, text):
+        assert r._time_left(seconds) == text
+
     async def test_edits_at_most_every_few_seconds(self, monkeypatch):
         now = [100.0]
         monkeypatch.setattr(r.time, "monotonic", lambda: now[0])
@@ -423,7 +438,16 @@ class TestEdit:
         msg = SimpleNamespace(edit_text=AsyncMock(side_effect=[TelegramRetryAfter(method=None, message="", retry_after=7), None]))
         await r._edit(msg, "x", reply_markup="kb")
         slept.assert_awaited_once_with(7)
-        assert msg.edit_text.await_count == 2 and msg.edit_text.await_args.kwargs["reply_markup"] == "kb"
+        assert msg.edit_text.await_count == 2
+        assert msg.edit_text.await_args.args == ("x",) and msg.edit_text.await_args.kwargs["reply_markup"] == "kb"
+
+    async def test_gives_up_after_the_second_refusal(self, monkeypatch):
+        slept = AsyncMock()
+        monkeypatch.setattr(r.asyncio, "sleep", slept)
+        msg = SimpleNamespace(edit_text=AsyncMock(side_effect=TelegramRetryAfter(method=None, message="", retry_after=600)))
+        await r._edit(msg, "x")
+        slept.assert_awaited_once_with(30)                       # never half a minute more than needed
+        assert msg.edit_text.await_count == 2
 
     async def test_progress_does_not_wait(self, monkeypatch):
         monkeypatch.setattr(r.asyncio, "sleep", AsyncMock(side_effect=AssertionError("must not wait")))

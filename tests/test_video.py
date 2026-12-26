@@ -118,6 +118,7 @@ class TestPickQualities:
     def test_images_and_protected_formats_are_skipped(self):
         assert self.ids([fmt("sb0", (48, 27), vcodec="none", acodec="none"), fmt("drm", 1080, has_drm=True),
                          {"url": "x"}, fmt("ok", 480)]) == ["ok"]
+        assert self.ids([fmt("ok", 480), fmt("sound", vcodec="none")]) == ["ok"]      # sound may be listed last
 
     def test_unknown_resolution_is_offered_last(self):
         assert self.ids([fmt("src"), fmt("hd", 720)]) == ["hd", "src"]
@@ -201,6 +202,25 @@ class TestRemoteSize:
         async with client_for(cdn({"f": 5}, seen)) as c:
             assert await v._remote_size(c, fmt("f", 720, http_headers={"Referer": "https://vk.com/"})) == 5
         assert seen == [("/f", "bytes=0-0", "https://vk.com/")]
+
+
+async def test_sizes_are_asked_from_the_address_the_links_are_signed_for(monkeypatch):
+    """VK binds links to the IPv4 address yt-dlp used (-4); over IPv6 it refuses."""
+    made = {}
+    real = httpx.AsyncClient
+
+    def transport(**kw):
+        made["transport"] = kw
+        return httpx.MockTransport(cdn({"f": 5 * MB}))
+
+    def client(**kw):
+        made["client"] = {k: val for k, val in kw.items() if k != "transport"}
+        return real(**kw)
+    monkeypatch.setattr(v.httpx, "AsyncHTTPTransport", transport)
+    monkeypatch.setattr(v.httpx, "AsyncClient", client)
+    assert await v._sizes([[fmt("f", 720)]], 0, None) == [5 * MB]
+    assert made == {"transport": {"local_address": "0.0.0.0", "retries": 1},
+                    "client": {"timeout": v.SIZE_TIMEOUT_SEC, "follow_redirects": True}}
 
 
 # ── probe ──────────────────────────────────────────────────────────────────
@@ -298,6 +318,33 @@ class TestProbe:
         with pytest.raises(v.VideoError, match="прямой эфир"):
             await v.probe("https://y")
 
+    async def test_cookies_are_passed(self, ytdlp, tmp_settings):
+        tmp_settings.cookies_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_settings.cookies_path.write_text("x")
+        calls = ytdlp({"title": "T", "formats": [fmt("a", 720, filesize=1)]})
+        await v.probe("https://y")
+        assert calls[0][0][-3:] == ("--cookies", str(tmp_settings.cookies_path), "https://y")
+
+    async def test_outcome_is_logged(self, ytdlp, caplog, monkeypatch):
+        clock = iter([100.0, 102.5])
+        monkeypatch.setattr(v.time, "monotonic", lambda: next(clock))
+        ytdlp({"title": "T", "duration": 61, "formats": [fmt("a", 480, filesize=30 * MB), fmt("b", 720, filesize=1500 * MB)]})
+        with caplog.at_level("INFO", logger="services.video"):
+            await v.probe("https://vkvideo.ru/video-1_2")
+        assert caplog.messages == ["link probe: https://vkvideo.ru/video-1_2: 61s, 720p 1500MB, 480p 30MB, took 2.5s"]
+
+    async def test_nothing_found_is_logged(self, ytdlp, caplog):
+        ytdlp({"_type": "playlist", "entries": []})
+        with pytest.raises(v.VideoError):
+            await v.probe("https://y/#secret")
+        assert caplog.messages == ["link probe found no video: https://y/"]
+
+    async def test_sound_only_log(self, ytdlp, caplog):
+        ytdlp({"title": "T", "formats": [fmt("mp3", vcodec="none", filesize=7)]})
+        with caplog.at_level("INFO", logger="services.video"):
+            info = await v.probe("https://y")
+        assert ": 0s, no video to offer, took " in caplog.messages[0] and info.duration == 0 and info.uploader == ""
+
     async def test_failure_tells_the_reason_and_logs_the_link(self, ytdlp, caplog):
         ytdlp(rc=1, raw=b"", err=b"ERROR: [vk] Access restricted")
         with pytest.raises(v.VideoError, match="Видео закрыто"):
@@ -378,6 +425,39 @@ class TestDownload:
         assert calls[0][0][1:8] == ("-f", "dash-a2/ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0")
         assert calls[0][1] == v.AUDIO_TIMEOUT_SEC
 
+    async def test_wanted_file_wins_over_a_bigger_leftover(self, disk, fake_ytdlp):
+        fake_ytdlp(("m4a", 900), ("mp3", 400))
+        assert (await v.download_audio("https://x")).endswith(".mp3")
+        fake_ytdlp(("webm", 900), ("mp4", 400))
+        assert (await v.download("https://x", OPTION)).endswith(".mp4")
+
+    async def test_biggest_file_when_the_wanted_kind_is_missing(self, disk, fake_ytdlp):
+        fake_ytdlp(("webm", 900), ("f140.m4a", 100))
+        assert (await v.download("https://x", OPTION)).endswith(".webm")
+
+    async def test_success_is_logged_with_size_and_time(self, disk, fake_ytdlp, caplog, monkeypatch):
+        fake_ytdlp(("mp4", 3 * MB))
+        monkeypatch.setattr(v, "_watch", lambda task, *a: asyncio.wait({task}))
+        clock = iter([100.0, 139.4])
+        monkeypatch.setattr(v.time, "monotonic", lambda: next(clock))
+        with caplog.at_level("INFO", logger="services.video"):
+            await v.download("https://vkvideo.ru/video-1_2#t", OPTION)
+        assert caplog.messages == ["downloaded https://vkvideo.ru/video-1_2: 3 MB in 39s"]
+
+    async def test_parallel_downloads_do_not_mix(self, disk, fake_ytdlp):
+        fake_ytdlp(("mp4", 700))
+        a, b = await asyncio.gather(v.download("https://x", OPTION), v.download("https://y", OPTION))
+        assert a != b and Path(a).stat().st_size == Path(b).stat().st_size == 700
+
+    async def test_mp3_progress(self, disk, fake_ytdlp):
+        fake_ytdlp(("m4a", 500), hold=0.05)
+        seen = []
+
+        async def on_progress(p):
+            seen.append((p.got, p.total))
+        await v.download_audio("https://x", v.VideoOption(0, "a", 500), on_progress)
+        assert (500, 500) in seen
+
     async def test_mp3_without_a_separate_track(self, disk, fake_ytdlp):
         calls = fake_ytdlp(("mp3", 4))
         await v.download_audio("https://x")
@@ -420,11 +500,12 @@ class TestDownload:
         assert "https://vkvideo.ru/video-1_2 -f url1080/bv*+ba/b" in caplog.text
 
     @pytest.mark.parametrize("writes", [(), (("mp4", 0),)])
-    async def test_success_without_a_file_is_a_failure(self, disk, fake_ytdlp, writes):
+    async def test_success_without_a_file_is_a_failure(self, disk, fake_ytdlp, writes, caplog):
         fake_ytdlp(*writes)
-        with pytest.raises(v.VideoError, match="не отдал"):
-            await v.download("https://x", OPTION)
+        with pytest.raises(v.VideoError, match="^Сайт не отдал это видео.$"):
+            await v.download("https://x", v.VideoOption(0, "0"))
         assert left_files() == []
+        assert caplog.messages == ["yt-dlp left no file: https://x -f 0/bv*+ba/b --merge-output-format mp4"]
 
     async def test_bigger_than_promised_is_stopped(self, disk, fake_ytdlp, tmp_settings, monkeypatch):
         monkeypatch.setattr(type(tmp_settings), "send_limit_bytes", property(lambda self: 1000))
@@ -501,6 +582,28 @@ class TestDiskGuard:
         with pytest.raises(v.VideoError, match="не хватает места"):
             await v.download_audio("https://x", v.VideoOption(0, "a", 100 * MB))
 
+    async def test_mp3_reserves_exactly_twice(self, disk, fake_ytdlp):
+        fake_ytdlp(("mp3", 1))
+        disk.free = 200 * MB + v.MIN_FREE
+        assert await v.download_audio("https://x", v.VideoOption(0, "a", 100 * MB))
+        disk.free = v.MIN_FREE
+        assert await v.download_audio("https://x")          # size unknown: only the reserve must be free
+
+    def test_what_is_already_written_is_not_counted_twice(self, disk, tmp_settings, monkeypatch):
+        # 1000 bytes reserved, 800 of them on disk (and so gone from the free space) → 200 still to come
+        (tmp_settings.download_path / "one.mp4").write_bytes(b"x" * 800)
+        monkeypatch.setitem(v._active, "one", 1000)
+        try:
+            disk.free = v.MIN_FREE + 200 + 50
+            v._require_disk(50)
+            with pytest.raises(v.VideoError, match="^На сервере сейчас не хватает места для этого файла. Выберите"):
+                v._require_disk(51)
+            (tmp_settings.download_path / "one.mp4").write_bytes(b"x" * 1500)     # took more than planned
+            disk.free = v.MIN_FREE + 50
+            v._require_disk(50)
+        finally:
+            del v._active["one"]
+
     async def test_running_downloads_count(self, disk, fake_ytdlp):
         fake_ytdlp(("mp4", 1), forever=True)
         disk.free = 1500 * MB + v.MIN_FREE
@@ -524,6 +627,54 @@ class TestDiskGuard:
 
     def test_real_free_space(self, tmp_settings):
         assert v._free() == pytest.approx(shutil.disk_usage(tmp_settings.download_path).free, rel=0.05)
+
+
+class TestWatch:
+    """_watch with a controlled clock: one look every 2 seconds."""
+
+    async def run(self, monkeypatch, tmp_settings, sizes, *, step=2.0, free=10**12):
+        looks = iter(sizes)
+        now = [0.0]
+
+        async def wait(tasks, timeout):
+            assert timeout == v.POLL_SEC
+            now[0] += step
+            size = next(looks, None)
+            if size is None:
+                return tasks, set()
+            (tmp_settings.download_path / "u.mp4").write_bytes(b"x" * size)
+            return set(), tasks
+        monkeypatch.setattr(v.asyncio, "wait", wait)
+        monkeypatch.setattr(v.time, "monotonic", lambda: now[0])
+        monkeypatch.setattr(v, "_free", lambda: free)
+        seen = []
+
+        async def on_progress(p):
+            seen.append(p)
+        await v._watch("task", "u", 900, on_progress)
+        return seen
+
+    async def test_speed_is_bytes_per_second_since_the_last_look(self, monkeypatch, tmp_settings):
+        assert await self.run(monkeypatch, tmp_settings, [300, 900, 500]) == [
+            v.Progress(300, 900, 150.0), v.Progress(900, 900, 300.0), v.Progress(500, 900, 0.0)]
+
+    async def test_silent_until_something_arrives(self, monkeypatch, tmp_settings):
+        assert await self.run(monkeypatch, tmp_settings, [0, 0]) == []
+
+    async def test_stall_is_measured_from_the_last_byte(self, monkeypatch, tmp_settings):
+        half = v.STALL_SEC / 2
+        assert len(await self.run(monkeypatch, tmp_settings, [5, 5, 5], step=half)) == 3        # exactly the limit is fine
+        with pytest.raises(v.VideoError, match="^Сайт перестал отдавать видео. Попробуйте ещё раз.$"):
+            await self.run(monkeypatch, tmp_settings, [5, 5, 5, 5], step=half)
+        assert len(await self.run(monkeypatch, tmp_settings, [5, 5, 6, 6, 7, 7], step=half)) == 6
+
+    async def test_limits_are_inclusive(self, monkeypatch, tmp_settings):
+        monkeypatch.setattr(type(tmp_settings), "send_limit_bytes", property(lambda self: 100))
+        assert len(await self.run(monkeypatch, tmp_settings, [100], free=v.MIN_FREE)) == 1
+        with pytest.raises(v.VideoError, match=v.TOO_BIG):
+            await self.run(monkeypatch, tmp_settings, [101])
+        with pytest.raises(v.VideoError, match="^На сервере закончилось место. Выберите качество пониже.$"):
+            await self.run(monkeypatch, tmp_settings, [100], free=v.MIN_FREE - 1)
 
 
 # ── what Telegram needs ────────────────────────────────────────────────────
@@ -562,6 +713,16 @@ class TestThumbnail:
         assert calls[0][calls[0].index("-ss") + 1] == "10.0"
         await v.thumbnail(str(tmp_path / "a.mp4"), 9000)
         assert calls[1][calls[1].index("-ss") + 1] == "30.0"
+        await v.thumbnail(str(tmp_path / "a.mp4"))
+        assert calls[2][calls[2].index("-ss") + 1] == "0.0"          # unknown length: the first frame
+
+    async def test_a_failed_ffmpeg_leaves_no_thumbnail(self, monkeypatch, tmp_path):
+        (tmp_path / "a.mp4.jpg").write_bytes(b"half a picture")
+
+        async def run(*cmd, timeout):
+            return 1, b"", b""
+        monkeypatch.setattr(v, "_run", run)
+        assert await v.thumbnail(str(tmp_path / "a.mp4")) is None
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
