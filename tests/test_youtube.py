@@ -152,6 +152,13 @@ class TestVideoTitle:
         (" - Title", "Chan", ("Chan", "- Title")),
         ('"Quoted" - "Name"', "x", ("Quoted", "Name")),
         ("A - B - C", "x", ("A", "B - C")),
+        # a dash inside brackets is not the one between artist and song
+        ("Metallica: One (Live in Berlin, Germany - May 30, 2026)", "Metallica",
+         ("Metallica", "Metallica: One (Live in Berlin, Germany - May 30, 2026)")),
+        ("Shape of You [ AMV | MIX ] Anime Mix", "Chan", ("Chan", "Shape of You [ AMV | MIX ] Anime Mix")),
+        ("Song (Live - 2019) - Band", "Band", ("Band", "Song (Live - 2019)")),
+        ("Band - Song (Live - 2019)", "x", ("Band", "Song (Live - 2019)")),
+        ("Band (feat. X - Song", "x", ("Band (feat. X", "Song")),  # never closed: a typo, not brackets
     ])
     def test_split(self, title, uploader, expected):
         assert yt.split_video_title(title, uploader) == expected

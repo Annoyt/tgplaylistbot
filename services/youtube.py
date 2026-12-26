@@ -176,6 +176,7 @@ async def _update_ytdlp() -> tuple[str, str] | None:
 
 _TITLE_SEPARATORS = (" - ", " – ", " — ", " || ", " | ", " // ")
 _TRACK_NUMBER_RE = re.compile(r"^\s*\d{1,3}\s*[.)]\s+")
+_BRACKETED_RE = re.compile(r"\([^()]*\)|\[[^\[\]]*\]")
 _UPLOADER_NOISE_RE = re.compile(r"(?:\s*-\s*topic|vevo|\s+official(?:\s+channel)?)\s*$", re.IGNORECASE)
 _QUOTED_TITLE_RE = re.compile(r'^([^:"«“]+):\s*["«“](.+?)["»”](.*)$')
 _QUOTES = "\"'«»“”„ "
@@ -204,11 +205,14 @@ def split_video_title(title: str, uploader: str) -> tuple[str, str]:
     """
     text = _TRACK_NUMBER_RE.sub("", title).strip()
     channel = clean_uploader(uploader)
+    # The dash in "Metallica: One (Live in Berlin - May 30)" splits nothing.
+    outside = _BRACKETED_RE.sub(lambda m: "_" * len(m.group(0)), text)
     for sep in _TITLE_SEPARATORS:
-        if sep not in text:
+        at = outside.find(sep)
+        if at < 0:
             continue
         # text is stripped and separators are space-padded: both sides non-empty
-        left, right = (p.strip() for p in text.split(sep, 1))
+        left, right = text[:at].strip(), text[at + len(sep):].strip()
         ch = _compact(channel)
         if ch and ch in _compact(right) and ch not in _compact(left):
             left, right = right, left  # "Numb (Official Video) – Linkin Park"

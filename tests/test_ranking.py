@@ -215,6 +215,87 @@ class TestAnalyzeQuery:
         assert Q("A", "B").raw == "A B" and Q("", "B").raw == "B"
 
 
+class TestLiveInTheQuery:
+    """People type "believer live"; only titles put it in brackets."""
+
+    BELIEVER = [T(artist="Imagine Dragons", title="Believer", duration=d) for d in (204, 205, 206)]
+    IN_VEGAS = T(artist="Imagine Dragons", title="Believer (Live in Vegas)", duration=215)
+
+    @staticmethod
+    def understood(query, tracks, artist=""):
+        q = R.analyze_query(artist, query, tracks)
+        return q.artist, q.title, set(q.versions)
+
+    @pytest.mark.parametrize("query", ["Imagine Dragons Believer live", "Believer Imagine Dragons  LIVE "])
+    def test_asks_for_a_concert(self, query):
+        assert self.understood(query, self.BELIEVER) == ("Imagine Dragons", "Believer", {"live"})
+
+    def test_concert_leads_only_when_asked(self):
+        tracks = [*self.BELIEVER, self.IN_VEGAS]
+        asked = R.rank(tracks, R.analyze_query("", "Imagine Dragons Believer live", tracks))
+        plain = R.rank(tracks, R.analyze_query("", "Imagine Dragons Believer", tracks))
+        assert asked[0] is self.IN_VEGAS and plain[-1] is self.IN_VEGAS
+
+    def test_artist_typed_separately(self):
+        assert self.understood("Believer live", self.BELIEVER, artist="Imagine Dragons") == \
+            ("Imagine Dragons", "Believer", {"live"})
+
+    def test_artist_concerts(self):
+        q = R.analyze_query("", "Imagine Dragons live", self.BELIEVER)
+        assert q.artist_mode and q.artist == "Imagine Dragons" and q.versions == {"live"}
+
+    def test_added_to_other_versions(self):
+        assert self.understood("Believer acoustic live", [])[2] == {"acoustic", "live"}
+
+    def test_part_of_the_name(self):
+        tracks = [T(artist="Taylor Swift", title="Long Live")] * 4
+        assert self.understood("Taylor Swift Long Live", tracks) == ("Taylor Swift", "Long Live", set())
+        assert self.understood("Taylor Swift Long Live live", tracks) == ("Taylor Swift", "Long Live", {"live"})
+
+    @pytest.mark.parametrize("named,elsewhere,part_of_name", [
+        (3, 9, True), (3, 10, False),  # a quarter of the titles with the word before it
+        (2, 0, False), (3, 0, True),   # and at least three
+    ])
+    def test_how_many_titles_make_it_a_name(self, named, elsewhere, part_of_name):
+        tracks = [T(artist="aa", title="Long Live")] * named + [T(artist="bb", title="Long Way")] * elsewhere
+        tracks += [T(artist="cc", title="Other")] * 30  # says nothing either way
+        assert self.understood("Long Live", tracks)[2] == (set() if part_of_name else {"live"})
+
+    def test_marked_concerts_are_not_a_name(self):
+        tracks = [T(artist="Queen", title="Bohemian Rhapsody - Live at Wembley")] * 5
+        assert "live" in self.understood("Bohemian Rhapsody live", tracks)[2]
+
+    def test_band_called_live(self):
+        band, fan = T(artist="Live", title="Lightning Crashes"), T(artist="Live Band", title="Lightning Crashes")
+        assert self.understood("Lightning Crashes Live", [band, band]) == ("Live", "Lightning Crashes", set())
+        assert self.understood("Lightning Crashes Live", [band, fan, fan])[2] == {"live"}
+
+    @pytest.mark.parametrize("query", ["live", "Live Forever", "Oliver Tree Alive", "Believer"])
+    def test_not_the_last_word_of_its_own(self, query):
+        assert self.understood(query, []) == ("", query, set())
+
+
+class TestSongTakenForAnArtist:
+    """"Live And Let Die - Paul McCartney" uploads put the song where the artist goes."""
+
+    SWAPPED = [T(artist="Live And Let Die", title="Paul McCartney")] * 5
+
+    def test_song_with_swapped_uploads(self):
+        tracks = self.SWAPPED + [T(artist="Paul McCartney", title="Live And Let Die (Remaster)")] * 8
+        q = R.analyze_query("", "Live and Let Die", tracks)
+        assert not q.artist_mode and q.title == "Live and Let Die"
+        assert R.rank(tracks, q)[0].artist == "Paul McCartney"
+
+    @pytest.mark.parametrize("called_it,is_artist", [(4, True), (5, False)])
+    def test_more_by_it_than_called_it(self, called_it, is_artist):
+        tracks = self.SWAPPED + [T(artist="Wings", title="Live and Let Die")] * called_it
+        assert R.analyze_query("", "Live and Let Die", tracks).artist_mode is is_artist
+
+    def test_self_titled_song_counts_for_the_artist(self):
+        tracks = [T(artist="Black Sabbath", title="Black Sabbath")] * 3
+        assert R.analyze_query("", "Black Sabbath", tracks).artist_mode
+
+
 class TestArtistMatches:
     def test_words_subset(self):
         assert R.artist_matches(T(artist="Кино, В. Цой"), "Кино")

@@ -308,12 +308,55 @@ def _infer_split(query: str, tracks: list[TrackInfo]) -> tuple[str, str]:
     return best
 
 
+# "believer live": typed without the brackets or dash a title would have.
+_ASKED_LIVE_RE = re.compile(r"(.*\S)\s+live\s*", re.IGNORECASE)
+
+
+def _split_off_live(title: str, tracks: list[TrackInfo]) -> tuple[str, bool]:
+    """"Believer live" → ("Believer", True): the last word asks for a concert.
+
+    It can also belong to the name, and the results tell: a quarter of their
+    titles or more carry it right there ("Long Live"; for a request it's under
+    a tenth), or they are by the band called Live.
+    """
+    m = _ASKED_LIVE_RE.fullmatch(title)
+    if not m or sum(1 for t in tracks if _words(t.artist) == ["live"]) >= 2:
+        return title, False
+    rest = m.group(1)
+    last = normalize(rest).rpartition(" ")[2]
+    in_name = elsewhere = 0
+    for t in tracks:
+        name = normalize(t.title)
+        if not _contains_words(name, f"{last} live"):
+            elsewhere += _contains_words(name, last)
+        elif "live" not in track_versions(t):  # "Song - Live at …" proves nothing
+            in_name += 1
+    if in_name >= 3 and in_name >= 0.25 * (in_name + elsewhere):
+        return title, False
+    return rest, True
+
+
+def _names_artist(query: str, tracks: list[TrackInfo]) -> bool:
+    """The query is an artist: many results are by it, more than are called it.
+
+    "Live And Let Die - Paul McCartney" uploads put the song where the artist
+    goes, so a share of "by it" alone took the song for a band.
+    """
+    by_it = sum(1 for t in tracks if artist_matches(t, query))
+    words = normalize(query)
+    called_it = sum(1 for t in tracks if _contains_words(normalize(t.title), words) and not artist_matches(t, query))
+    return by_it >= 3 and by_it >= 0.25 * len(tracks) and by_it > called_it
+
+
 def analyze_query(artist: str, title: str, tracks: list[TrackInfo], *, artist_mode: bool = False) -> Query:
     """Build the ranking query from what the user typed and what was found."""
     raw = f"{artist} {title}".strip()
+    versions = versions_of(raw)
+    title, asks_live = _split_off_live(title, tracks)
+    if asks_live:
+        versions |= {"live"}
     if not artist and title and not artist_mode:
-        by_it = sum(1 for t in tracks if artist_matches(t, title))
-        if by_it >= 3 and by_it >= 0.25 * len(tracks):
+        if _names_artist(title, tracks):
             artist, title, artist_mode = title, "", True
         else:
             artist, title = _infer_split(title, tracks)
@@ -321,7 +364,7 @@ def analyze_query(artist: str, title: str, tracks: list[TrackInfo], *, artist_mo
         artist_mode = True
     return Query(
         artist=artist, title=title, artist_mode=artist_mode,
-        versions=versions_of(raw), longform=is_longform_query(raw),
+        versions=versions, longform=is_longform_query(raw),
     )
 
 
