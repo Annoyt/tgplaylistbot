@@ -14,6 +14,7 @@ from bot.handlers.audiobook import router as audiobook_router
 from bot.handlers.callbacks import router as callbacks_router
 from bot.handlers.captcha import router as captcha_router
 from bot.handlers.forum import router as forum_router
+from bot.handlers.links import router as links_router
 from bot.handlers.onboarding import router as onboarding_router
 from bot.handlers.recognize import router as recognize_router
 from bot.handlers.search import router as search_router
@@ -66,15 +67,16 @@ async def run_bot() -> None:
     # Route through a self-hosted Bot API server if configured (lifts the 50 MB
     # send limit to 2 GB — needed to deliver whole audiobooks).
     if settings.local_bot_api:
-        from aiogram.client.session.aiohttp import AiohttpSession
         from aiogram.client.telegram import TelegramAPIServer
+
+        from bot.media import UploadSession
 
         api_server = TelegramAPIServer.from_base(
             settings.telegram_api_base_url.rstrip("/"), is_local=True
         )
         bot = Bot(
             token=settings.telegram_bot_token,
-            session=AiohttpSession(api=api_server),
+            session=UploadSession(api=api_server),
         )
         logger.info("📡 Using local Bot API server at %s (2 GB uploads)", settings.telegram_api_base_url)
     else:
@@ -88,6 +90,7 @@ async def run_bot() -> None:
     dp.include_router(settings_router)
     dp.include_router(admin_router)
     dp.include_router(recognize_router)
+    dp.include_router(links_router)
     dp.include_router(callbacks_router)
     dp.include_router(forum_router)
     dp.include_router(auth_router)  # Handles OAuth links

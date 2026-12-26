@@ -34,12 +34,15 @@ omit = ["tests/*"]
 # Copy the whole app into mutants/, but only mutate the logic-heavy modules
 # that have focused unit tests. Run: .venv/bin/mutmut run && .venv/bin/mutmut results
 source_paths = ["app", "bot", "services", "config.py", "run.py"]
-also_copy = ["tests", "pyproject.toml"]
+also_copy = ["tests", "ytdlp_plugins", "pyproject.toml"]
 only_mutate = [
     "bot/handlers/search.py",
     "bot/keyboards/inline.py",
     "bot/signature.py",
     "services/youtube.py",
+    "services/video.py",
+    "bot/handlers/links.py",
+    "bot/media.py",
     "services/cache.py",
     "services/hls_downloader.py",
     "app/db/models.py",
