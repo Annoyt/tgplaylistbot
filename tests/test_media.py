@@ -46,7 +46,8 @@ class TestSendFile:
         assert await media.send_file(send, "/tmp/musicbot/a.mp4") == "sent"
         second = send.await_args.args[0]
         assert isinstance(second, FSInputFile) and second.path == "/tmp/musicbot/a.mp4"
-        assert "uploading it instead" in caplog.text
+        assert caplog.messages == [
+            "Bot API server can't read /tmp/musicbot/a.mp4 (Telegram server says - wrong file), uploading it instead"]
 
     async def test_cloud_api_always_uploads(self, monkeypatch):
         monkeypatch.setattr(media.settings, "telegram_api_base_url", "")
