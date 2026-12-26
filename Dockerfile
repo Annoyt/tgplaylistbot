@@ -26,6 +26,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 # App code
 COPY . .
 
+# Our yt-dlp plugins (fixes for VK videos), where every yt-dlp run finds them,
+# whatever version it has updated itself to. Fail the build if it doesn't.
+RUN mkdir -p /etc/yt-dlp && ln -s /app/ytdlp_plugins /etc/yt-dlp/plugins \
+    && yt-dlp -v 2>&1 | grep -q "Extractor Plugins: musicbot (VKIE)"
+
 # Create dirs
 RUN mkdir -p /tmp/musicbot data
 

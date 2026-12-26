@@ -527,7 +527,7 @@ def rank_by_relevance(
 
 
 
-@router.message(F.text.regexp(r'https?://(?:m\.)?vk\.com/(?:music/playlist/|audio\?z=audio_playlist)(-?\d+)_(\d+)(?:(?:/|%2F|_)([a-zA-Z0-9]+))?'))
+@router.message(F.text.regexp(r'https?://(?:m\.)?vk\.(?:com|ru)/(?:music/playlist/|audio\?z=audio_playlist)(-?\d+)_(\d+)(?:(?:/|%2F|_)([a-zA-Z0-9]+))?'))
 async def vk_playlist_url(message: Message) -> None:
     """Handle VK playlist URLs."""
     text = message.text.strip()

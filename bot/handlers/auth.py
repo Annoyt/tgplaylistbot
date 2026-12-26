@@ -5,6 +5,7 @@ import logging
 from aiogram import F, Router
 from aiogram.types import Message
 from aiogram.filters import Command
+from magic_filter import RegexpMode
 
 from app.db.database import get_db
 from bot.handlers.admin import is_bot_admin
@@ -36,7 +37,9 @@ async def cmd_auth(message: Message):
     )
     await message.answer(text, parse_mode="HTML", disable_web_page_preview=True)
 
-@router.message(F.text.regexp(r"access_token=([a-zA-Z0-9\.\-_]+)"))
+# SEARCH: the default MATCH only took a bare "access_token=…", so a pasted
+# https://oauth.vk.com/blank.html#access_token=… never got here.
+@router.message(F.text.regexp(r"access_token=([a-zA-Z0-9\.\-_]+)", mode=RegexpMode.SEARCH))
 async def handle_vk_token_link(message: Message):
     """Extract and save VK token from URL or raw string."""
     text = message.text
