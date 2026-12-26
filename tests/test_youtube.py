@@ -70,16 +70,6 @@ class TestYtdlpError:
         assert yt.ytdlp_error(b"ERROR: \xff\xfe bad") .startswith("ERROR: ")
 
 
-# ── format args ────────────────────────────────────────────────────────────
-
-class TestVideoFormatArgs:
-    def test_best(self):
-        assert yt._video_format_args(None) == ["-f", "bv*+ba/b"]
-
-    def test_capped_by_smaller_side(self):
-        assert yt._video_format_args(720) == ["-f", "bv*+ba/b", "-S", "res:720"]
-
-
 # ── search ─────────────────────────────────────────────────────────────────
 
 class TestSearch:
@@ -191,51 +181,6 @@ class TestVideoTitle:
         assert yt.is_official_upload(uploader, artist, title, verified) is expected
 
 
-# ── downloads ──────────────────────────────────────────────────────────────
-
-class TestDownloadFromUrl:
-    async def test_success_returns_mp3_and_passes_flags(self, spawned, tmp_path, fixed_uid):
-        def make(args):
-            return FakeProc(on_communicate=lambda: (tmp_path / f"{fixed_uid}.mp3").write_bytes(b"ID3"))
-        spawned.factory = make
-        path = await yt.download_from_url("https://www.tiktok.com/@u/video/1", download_dir=tmp_path)
-        assert path == str(tmp_path / f"{fixed_uid}.mp3")
-        cmd = spawned.calls[0]
-        assert cmd[0] == "yt-dlp" and cmd[-1] == "https://www.tiktok.com/@u/video/1"
-        assert "youtube:player_client=default,android_vr" in cmd
-        assert cmd[cmd.index("--audio-format") + 1] == "mp3"
-
-    async def test_failure_returns_none(self, spawned, tmp_path, fixed_uid):
-        spawned.factory = lambda a: FakeProc(rc=1, err=b"ERROR: nope")
-        assert await yt.download_from_url("https://x", download_dir=tmp_path) is None
-
-    async def test_empty_file_is_failure(self, spawned, tmp_path, fixed_uid):
-        spawned.factory = lambda a: FakeProc(on_communicate=lambda: (tmp_path / f"{fixed_uid}.mp3").write_bytes(b""))
-        assert await yt.download_from_url("https://x", download_dir=tmp_path) is None
-
-    async def test_cookies_passed_when_present(self, spawned, tmp_path, fixed_uid, tmp_settings):
-        tmp_settings.cookies_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_settings.cookies_path.write_text("# Netscape")
-        spawned.factory = lambda a: FakeProc(rc=1)
-        await yt.download_from_url("https://x", download_dir=tmp_path)
-        cmd = spawned.calls[0]
-        assert cmd[cmd.index("--cookies") + 1] == str(tmp_settings.cookies_path)
-
-
-class TestDownloadVideo:
-    async def test_uses_shared_format_args_and_finds_any_extension(self, spawned, tmp_path, fixed_uid):
-        spawned.factory = lambda a: FakeProc(on_communicate=lambda: (tmp_path / f"{fixed_uid}.mkv").write_bytes(b"v"))
-        path = await yt.download_video_from_url("https://x", max_height=720, download_dir=tmp_path)
-        assert path == str(tmp_path / f"{fixed_uid}.mkv")
-        cmd = spawned.calls[0]
-        assert cmd[1:5] == ["-f", "bv*+ba/b", "-S", "res:720"]
-        assert cmd[cmd.index("--merge-output-format") + 1] == "mp4"
-
-    async def test_failure(self, spawned, tmp_path, fixed_uid):
-        spawned.factory = lambda a: FakeProc(rc=1)
-        assert await yt.download_video_from_url("https://x", download_dir=tmp_path) is None
-
-
 class TestDownloadTrack:
     async def test_mp3_quality_command(self, spawned, tmp_path, fixed_uid, make_track):
         spawned.factory = lambda a: FakeProc(on_communicate=lambda: (tmp_path / f"{fixed_uid}.mp3").write_bytes(b"a"))
@@ -251,50 +196,6 @@ class TestDownloadTrack:
         assert path.endswith(".flac")
         cmd = spawned.calls[0]
         assert cmd[cmd.index("--audio-format") + 1] == "flac"
-
-
-# ── probe_video_sizes ──────────────────────────────────────────────────────
-
-class TestProbeVideoSizes:
-    async def test_estimates_from_offline_selection(self, monkeypatch, tmp_settings):
-        seen_info_paths = []
-
-        async def fake_run(*cmd, timeout=300):
-            if "-J" in cmd:
-                return 0, json.dumps({"duration": 100}).encode(), b""
-            info = cmd[cmd.index("--load-info-json") + 1]
-            seen_info_paths.append(info)
-            assert os.path.exists(info)
-            if "res:360" in cmd:
-                return 0, b"1000 NA\n", b""
-            if "res:720" in cmd:
-                return 0, b"NA 800\n", b""          # HLS: 800 kbit/s * 125 * 100 s
-            return 0, b"NA NA\n", b""
-
-        monkeypatch.setattr(yt, "_run", fake_run)
-        sizes = await yt.probe_video_sizes("https://x")
-        assert sizes == {"duration": 100, "360": 1000, "720": 800 * 125 * 100, "best": 0}
-        assert len(seen_info_paths) == 3 and not os.path.exists(seen_info_paths[0])
-
-    async def test_metadata_failure_returns_none(self, monkeypatch, tmp_settings):
-        async def fake_run(*cmd, timeout=300):
-            return 1, b"", b"ERROR"
-        monkeypatch.setattr(yt, "_run", fake_run)
-        assert await yt.probe_video_sizes("https://x") is None
-
-    async def test_bad_json_returns_none(self, monkeypatch, tmp_settings):
-        async def fake_run(*cmd, timeout=300):
-            return 0, b"{not json", b""
-        monkeypatch.setattr(yt, "_run", fake_run)
-        assert await yt.probe_video_sizes("https://x") is None
-
-    async def test_selection_failure_is_zero(self, monkeypatch, tmp_settings):
-        async def fake_run(*cmd, timeout=300):
-            if "-J" in cmd:
-                return 0, b'{"duration": 10}', b""
-            return 1, b"", b""
-        monkeypatch.setattr(yt, "_run", fake_run)
-        assert await yt.probe_video_sizes("https://x") == {"duration": 10, "360": 0, "720": 0, "best": 0}
 
 
 # ── _run ───────────────────────────────────────────────────────────────────
@@ -425,21 +326,8 @@ class TestHardening:
         spawned.factory = lambda a: FakeProc(rc=1)
         await yt.download(make_track(), "mp3_320", download_dir=tmp_path)
         await yt.download(make_track(), "flac", download_dir=tmp_path)
-        await yt.download_from_url("https://x", download_dir=tmp_path)
-        await yt.download_video_from_url("https://x", download_dir=tmp_path)
         for cmd in spawned.calls:
             assert cmd[cmd.index("--match-filter") + 1] == "!is_live", cmd
-
-    async def test_url_download_ignores_playlists(self, spawned, tmp_path, fixed_uid):
-        spawned.factory = lambda a: FakeProc(rc=1)
-        await yt.download_from_url("https://youtube.com/watch?v=X&list=PL1", download_dir=tmp_path)
-        assert "--no-playlist" in spawned.calls[0]
-
-    async def test_url_is_last_argument(self, spawned, tmp_path, fixed_uid):
-        spawned.factory = lambda a: FakeProc(rc=1)
-        await yt.download_from_url("https://a", download_dir=tmp_path)
-        await yt.download_video_from_url("https://b", download_dir=tmp_path)
-        assert [c[-1] for c in spawned.calls] == ["https://a", "https://b"]
 
     async def test_subprocess_gets_own_session_for_group_kill(self, monkeypatch):
         seen = {}
@@ -523,17 +411,6 @@ class TestUpdateHealing:
 # ── exact yt-dlp command lines (kill flag-level mutants) ───────────────────
 
 class TestExactCommands:
-    async def test_download_from_url(self, spawned, tmp_path, fixed_uid):
-        spawned.factory = lambda a: FakeProc(rc=1)
-        await yt.download_from_url("https://x", download_dir=tmp_path)
-        assert spawned.calls[0] == [
-            "yt-dlp", "-x", "--audio-format", "mp3", "--audio-quality", "0", "--hls-prefer-native",
-            "--fragment-retries", "10", "--retries", "3", "--no-part", "--fixup", "detect_or_warn",
-            "--user-agent", yt.BROWSER_UA, "--extractor-args", "youtube:player_client=default,android_vr", "-4",
-            "-o", str(tmp_path / "fixeduid.%(ext)s"), "--max-filesize", f"{yt.settings.max_file_size_mb}m",
-            "--no-playlist", "--match-filter", "!is_live", "--no-progress", "https://x",
-        ]
-
     async def test_download_mp3(self, spawned, tmp_path, fixed_uid, make_track):
         spawned.factory = lambda a: FakeProc(rc=1)
         await yt.download(make_track(source_id="v"), "mp3_320", download_dir=tmp_path)
@@ -552,18 +429,6 @@ class TestExactCommands:
             "--user-agent", yt.BROWSER_UA, "--extractor-args", "youtube:player_client=default,android_vr", "-4",
             "-o", str(tmp_path / "fixeduid.%(ext)s"), "--max-filesize", f"{yt.settings.max_file_size_mb}m",
             "--match-filter", "!is_live", "--no-progress", "https://www.youtube.com/watch?v=v",
-        ]
-
-    async def test_download_video(self, spawned, tmp_path, fixed_uid):
-        spawned.factory = lambda a: FakeProc(rc=1)
-        await yt.download_video_from_url("https://x", max_height=360, download_dir=tmp_path)
-        limit = yt.settings.send_limit_bytes // (1024 * 1024)
-        assert spawned.calls[0] == [
-            "yt-dlp", "-f", "bv*+ba/b", "-S", "res:360", "--merge-output-format", "mp4", "--no-playlist",
-            "--fragment-retries", "10", "--retries", "3", "--no-part",
-            "--user-agent", yt.BROWSER_UA, "--extractor-args", "youtube:player_client=default,android_vr", "-4",
-            "-o", str(tmp_path / "fixeduid.%(ext)s"), "--max-filesize", f"{limit}m",
-            "--match-filter", "!is_live", "--no-progress", "https://x",
         ]
 
     async def test_search(self, spawned):
@@ -639,41 +504,7 @@ class TestExactUpdateCommands:
         assert seen["stdout"] == yt.asyncio.subprocess.PIPE and seen["stderr"] == yt.asyncio.subprocess.PIPE
 
 
-class TestExactProbeAndSearch:
-    async def test_probe_commands(self, monkeypatch, tmp_settings):
-        calls = []
-
-        async def fake_run(*cmd, timeout=300):
-            calls.append((cmd, timeout))
-            return (0, b'{"duration": 5}', b"") if "-J" in cmd else (0, b"10 NA", b"")
-        monkeypatch.setattr(yt, "_run", fake_run)
-        await yt.probe_video_sizes("https://v")
-        meta, *selections = calls
-        assert meta == (("yt-dlp", "-J", "--no-warnings", "--no-playlist", "--user-agent", yt.BROWSER_UA,
-                         "--extractor-args", "youtube:player_client=default,android_vr", "-4", "https://v"), 90)
-        info = selections[0][0][2]
-        assert sorted(selections) == sorted([
-            (("yt-dlp", "--load-info-json", info, "--no-warnings", "-f", "bv*+ba/b", "-S", "res:360",
-              "-O", "%(filesize,filesize_approx)s %(tbr)s"), 30),
-            (("yt-dlp", "--load-info-json", info, "--no-warnings", "-f", "bv*+ba/b", "-S", "res:720",
-              "-O", "%(filesize,filesize_approx)s %(tbr)s"), 30),
-            (("yt-dlp", "--load-info-json", info, "--no-warnings", "-f", "bv*+ba/b",
-              "-O", "%(filesize,filesize_approx)s %(tbr)s"), 30),
-        ])
-        assert info.endswith(".info.json") and info.startswith(str(tmp_settings.download_path))
-
-    async def test_probe_float_and_short_output(self, monkeypatch, tmp_settings):
-        async def fake_run(*cmd, timeout=300):
-            if "-J" in cmd:
-                return 0, b'{"duration": 10}', b""
-            if "res:360" in cmd:
-                return 0, b"1234.9", b""          # size only, no tbr column
-            if "res:720" in cmd:
-                return 0, b"NA 1.5", b""
-            return 0, b"", b""
-        monkeypatch.setattr(yt, "_run", fake_run)
-        assert await yt.probe_video_sizes("https://v") == {"duration": 10, "360": 1234, "720": 1875, "best": 0}
-
+class TestExactSearch:
     async def test_search_defaults_for_missing_fields(self, spawned):
         spawned.factory = lambda a: FakeProc(out=b'{"id": "z"}\n{"title": "T", "duration": 7, "url": "u"}\n')
         a, b = await yt.search("q")

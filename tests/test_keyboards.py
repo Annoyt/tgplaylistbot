@@ -3,6 +3,7 @@
 import pytest
 
 from bot.keyboards import inline as kb
+from services.video import VideoInfo, VideoOption
 
 TELEGRAM_CALLBACK_LIMIT = 64  # bytes, not characters
 
@@ -16,42 +17,48 @@ def assert_within_limit(markup):
         assert len(data.encode("utf-8")) <= TELEGRAM_CALLBACK_LIMIT, data
 
 
-class TestMbLabel:
+class TestSizeLabel:
     @pytest.mark.parametrize("size,expected", [
-        (0, "720p"),
-        (-5, "720p"),
-        (None, "720p"),
-        (1, "720p (~1KB)"),               # rounds up to at least 1KB
-        (220 * 1024, "720p (~220KB)"),
-        (1024 * 1024 - 1, "720p (~1024KB)"),
-        (1024 * 1024, "720p (~1.0MB)"),
-        (int(9.94 * 1024 * 1024), "720p (~9.9MB)"),
-        (10 * 1024 * 1024, "720p (~10MB)"),
-        (232 * 1024 * 1024, "720p (~232MB)"),
+        (0, "1 КБ"), (1, "1 КБ"), (1024, "1 КБ"), (2 * 1024 + 300, "2 КБ"), (220 * 1024, "220 КБ"), (999 * 1024, "999 КБ"),
+        (1000 * 1024, "1 МБ"), (int(5.3 * 2**20), "5,3 МБ"), (9 * 2**20, "9 МБ"), (10 * 2**20, "10 МБ"), (int(10.4 * 2**20), "10 МБ"),
+        (553 * 2**20, "553 МБ"), (999 * 2**20, "999 МБ"), (1000 * 2**20, "1 ГБ"),
+        (int(1.1 * 2**30), "1,1 ГБ"), (2000 * 2**20, "2 ГБ"), (40 * 2**30, "40 ГБ"),
     ])
     def test_formats(self, size, expected):
-        assert kb._mb_label("720p", size) == expected
+        assert kb.size_label(size) == expected
 
 
-class TestLinkMenu:
-    def test_buttons_and_payloads(self):
-        m = kb.link_menu_kb("tok123")
-        assert all_callback_data(m) == ["lv:tok123", "lva:tok123", "lr:tok123"]
-        assert [b.text for row in m.inline_keyboard for b in row] == [
-            "🎬 Скачать видео", "🎧 Звук MP3", "🎵 Найти трек из видео",
+def info(*options, **kw):
+    kw.setdefault("title", "T")
+    return VideoInfo(options=tuple(VideoOption(res, f"f{res}", size) for res, size in options), **kw)
+
+
+class TestLinkKb:
+    def test_qualities_in_one_row_with_sizes(self):
+        m = kb.link_kb("tok", info((1080, int(1.1 * 2**30)), (720, 553 * 2**20), (480, 228 * 2**20), duration=1983))
+        assert snapshot(m) == [
+            [("1080p 1,1 ГБ", "lvr:tok:1080"), ("720p 553 МБ", "lvr:tok:720"), ("480p 228 МБ", "lvr:tok:480")],
+            [("🎧 MP3", "lva:tok")],                                    # 33 minutes: no track to look for
         ]
 
+    def test_single_quality_is_one_plain_button(self):
+        assert snapshot(kb.link_kb("tok", info((1080, 19 * 2**20), duration=22))) == [
+            [("🎬 Скачать 1080p 19 МБ", "lvr:tok:1080")],
+            [("🎧 MP3", "lva:tok"), ("🎵 Найти трек", "lr:tok")],
+        ]
 
-class TestVideoRes:
-    def test_payloads_and_size_labels(self):
-        m = kb.video_res_kb("t", {"best": 20 * 1024 * 1024, "720": 5 * 1024 * 1024, "360": 0})
-        assert all_callback_data(m) == ["lvr:t:best", "lvr:t:720", "lvr:t:360", "lva:t", "lvf:t"]
-        texts = [b.text for b in m.inline_keyboard[0]]
-        assert texts == ["🏆 Лучшее (~20MB)", "720p (~5.0MB)", "360p"]
+    def test_unknown_resolution_and_size(self):
+        assert snapshot(kb.link_kb("tok", info((0, 0))))[0] == [("🎬 Скачать видео", "lvr:tok:0")]
 
-    def test_no_sizes(self):
-        texts = [b.text for b in kb.video_res_kb("t").inline_keyboard[0]]
-        assert texts == ["🏆 Лучшее", "720p", "360p"]
+    def test_no_video_leaves_the_sound(self):
+        assert snapshot(kb.link_kb("tok", info(duration=200))) == [[("🎧 MP3", "lva:tok"), ("🎵 Найти трек", "lr:tok")]]
+
+    @pytest.mark.parametrize("duration,offered", [(0, True), (600, True), (601, False)])
+    def test_track_search_only_for_short_videos(self, duration, offered):
+        assert ("lr:tok" in all_callback_data(kb.link_kb("tok", info((720, 1), duration=duration)))) is offered
+
+    def test_callbacks_fit(self):
+        assert_within_limit(kb.link_kb("0123456789", info((2160, 1), (1440, 1), (1080, 1))))
 
 
 class TestSearchResults:
@@ -246,12 +253,6 @@ class TestSnapshots:
         assert [b.text for b in m.keyboard[0]] == ["🎵 Музыка", "📚 Аудиокниги"]
         assert m.resize_keyboard is True and m.is_persistent is True
         assert m.input_field_placeholder == "Название трека или книги…"
-
-    def test_video_res_full(self):
-        assert snapshot(kb.video_res_kb("t")) == [
-            [("🏆 Лучшее", "lvr:t:best"), ("720p", "lvr:t:720"), ("360p", "lvr:t:360")],
-            [("🎵 Только звук (MP3)", "lva:t"), ("📄 Как файл", "lvf:t")],
-        ]
 
     def test_track_detail_full(self):
         assert snapshot(kb.track_detail_kb(2, is_cached=True, page=4)) == [

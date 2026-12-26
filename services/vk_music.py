@@ -6,6 +6,7 @@ import asyncio
 import logging
 from pathlib import Path
 
+import requests
 
 from app.db.models import TrackInfo
 from services.bitrate_probe import probe_bitrates
@@ -33,6 +34,20 @@ async def _get_vk_creds():
 
 OFFICIAL_UA = "VKAndroidApp/8.53-15779 (Android 13; SDK 33; arm64-v8a; Xiaomi Redmi Note 11; ru; 2400x1080)"
 
+# (connect, read) seconds. The connect timeout is per address: from the bot's
+# server one of VK's never answers, and vk_api, which sets no timeouts, waited
+# two minutes on it before trying the next (a login once took 4:22).
+VK_TIMEOUT = (4, 30)
+
+
+class _VKSession(requests.Session):
+    """A session that gives up on a silent server."""
+
+    def request(self, method, url, **kwargs):
+        kwargs.setdefault("timeout", VK_TIMEOUT)
+        return super().request(method, url, **kwargs)
+
+
 def _init_vk_audio(creds: dict, captcha_handler=None):
     """Initialize VK audio session (blocking, run in executor)."""
     import vk_api
@@ -50,7 +65,7 @@ def _init_vk_audio(creds: dict, captcha_handler=None):
         # Prioritize token over login/password
         if token:
             logger.info("VK Audio: Initializing session via TOKEN...")
-            session = vk_api.VkApi(token=token, captcha_handler=captcha_handler)
+            session = vk_api.VkApi(token=token, captcha_handler=captcha_handler, session=_VKSession())
         elif login and password:
             logger.info(f"VK Audio: Initializing session via LOGIN ({login[:3]}***)...")
             # Use Kate Mobile app_id (2274003) for better music access
@@ -58,7 +73,8 @@ def _init_vk_audio(creds: dict, captcha_handler=None):
                 login=login,
                 password=password,
                 app_id=2274003,
-                captcha_handler=captcha_handler
+                captcha_handler=captcha_handler,
+                session=_VKSession(),
             )
             try:
                 session.auth(token_only=True)

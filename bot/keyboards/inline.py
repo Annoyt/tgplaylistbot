@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -9,6 +11,9 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 from app.db.models import TrackInfo
+
+if TYPE_CHECKING:
+    from services.video import VideoInfo
 
 # Reply-keyboard labels (also matched as text in the audiobook handler).
 BTN_MUSIC = "🎵 Музыка"
@@ -161,51 +166,38 @@ def track_detail_kb(track_index: int, source_name: str = "MP3", is_admin: bool =
 
 
 
-def link_menu_kb(token: str) -> InlineKeyboardMarkup:
-    """What to do with a pasted link: the video, its audio, or find its track."""
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="🎬 Скачать видео", callback_data=f"lv:{token}"),
-            InlineKeyboardButton(text="🎧 Звук MP3", callback_data=f"lva:{token}"),
-        ],
-        [InlineKeyboardButton(text="🎵 Найти трек из видео", callback_data=f"lr:{token}")],
-    ])
+def size_label(size: int) -> str:
+    """'220 КБ', '5,3 МБ', '553 МБ', '1,1 ГБ'."""
+    value, unit = max(size, 1024) / 1024, "КБ"
+    for bigger in ("МБ", "ГБ"):
+        if value < 1000:
+            break
+        value, unit = value / 1024, bigger
+    digits = f"{value:.1f}" if value < 10 and unit != "КБ" else f"{value:.0f}"
+    return f"{digits.removesuffix('.0').replace('.', ',')} {unit}"
 
 
-def _mb_label(base: str, size_bytes: int) -> str:
-    """Append an approx size like '720p (~18MB)' when known.
-
-    Small files get KB / one decimal: whole MB showed a 220KB Short as "~0MB".
-    """
-    if not size_bytes or size_bytes <= 0:
-        return base
-    mb = size_bytes / (1024 * 1024)
-    if mb < 1:
-        size = f"{max(1, round(size_bytes / 1024))}KB"
-    elif mb < 10:
-        size = f"{mb:.1f}MB"
-    else:
-        size = f"{mb:.0f}MB"
-    return f"{base} (~{size})"
+# Recognition listens to a short piece; "the track" of a film makes no sense.
+RECOGNIZE_MAX_SEC = 10 * 60
 
 
-def video_res_kb(token: str, sizes: dict | None = None) -> InlineKeyboardMarkup:
-    """Resolution picker + audio-only / send-as-file options.
+def link_kb(token: str, info: VideoInfo) -> InlineKeyboardMarkup:
+    """Everything a pasted link offers, in one step: the qualities this video
+    really has (with sizes), its sound, and its track if it's short."""
+    def quality(option, prefix: str = "") -> InlineKeyboardButton:
+        size = f" {size_label(option.size)}" if option.size else ""
+        return InlineKeyboardButton(text=f"{prefix}{option.label}{size}", callback_data=f"lvr:{token}:{option.res}")
 
-    ``sizes`` (from youtube.probe_video_sizes) annotates buttons with ~MB.
-    """
-    sizes = sizes or {}
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text=_mb_label("🏆 Лучшее", sizes.get("best", 0)), callback_data=f"lvr:{token}:best"),
-            InlineKeyboardButton(text=_mb_label("720p", sizes.get("720", 0)), callback_data=f"lvr:{token}:720"),
-            InlineKeyboardButton(text=_mb_label("360p", sizes.get("360", 0)), callback_data=f"lvr:{token}:360"),
-        ],
-        [
-            InlineKeyboardButton(text="🎵 Только звук (MP3)", callback_data=f"lva:{token}"),
-            InlineKeyboardButton(text="📄 Как файл", callback_data=f"lvf:{token}"),
-        ],
-    ])
+    rows: list[list[InlineKeyboardButton]] = []
+    if len(info.options) == 1:
+        rows.append([quality(info.options[0], "🎬 Скачать ")])
+    elif info.options:
+        rows.append([quality(o) for o in info.options])
+    other = [InlineKeyboardButton(text="🎧 MP3", callback_data=f"lva:{token}")]
+    if info.duration <= RECOGNIZE_MAX_SEC:
+        other.append(InlineKeyboardButton(text="🎵 Найти трек", callback_data=f"lr:{token}"))
+    rows.append(other)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def settings_kb(quality: str, priority: str) -> InlineKeyboardMarkup:

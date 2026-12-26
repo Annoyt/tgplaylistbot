@@ -61,6 +61,45 @@ class TestCreds:
         assert (await vk._get_vk_creds())["token"] == "env-token"
 
 
+class TestSession:
+    """vk_api sets no timeouts, and one of VK's addresses never answers from the server."""
+
+    @pytest.fixture
+    def made(self, monkeypatch):
+        import vk_api
+        import vk_api.audio
+        calls = []
+
+        class Api:
+            def __init__(self, **kw):
+                calls.append(kw)
+                self.http = kw["session"]
+
+            def auth(self, **kw):
+                calls.append({"auth": kw})
+        monkeypatch.setattr(vk_api, "VkApi", Api)
+        monkeypatch.setattr(vk_api.audio, "VkAudio", lambda session: session)
+        return calls
+
+    @pytest.mark.parametrize("creds", [{"token": "t"}, {"login": "+79990000000", "password": "p"}])
+    def test_every_login_uses_a_session_with_timeouts(self, made, creds):
+        audio = vk._init_vk_audio(creds)
+        assert isinstance(made[0]["session"], vk._VKSession)
+        assert audio.http.headers["User-Agent"] == vk.OFFICIAL_UA
+
+    def test_nothing_to_log_in_with(self, made):
+        assert vk._init_vk_audio({"login": "only"}) is None and made == []
+
+    def test_timeouts(self, monkeypatch):
+        sent = []
+        monkeypatch.setattr(vk.requests.Session, "request", lambda self, method, url, **kw: sent.append((method, url, kw)))
+        session = vk._VKSession()
+        session.post("https://api.vk.com/method/x", {"a": 1})
+        session.get("https://vk.com", timeout=1)
+        assert sent[0][:2] == ("POST", "https://api.vk.com/method/x") and sent[0][2]["timeout"] == (4, 30)
+        assert sent[0][2]["data"] == {"a": 1} and sent[1][2]["timeout"] == 1
+
+
 class TestSearch:
     async def test_maps_items_and_measured_bitrate(self, db, fake_vk, monkeypatch):
         items = [dict(ITEMS[0], url="https://cdn/a/index.m3u8", is_official=True, album={"title": "Evolve"}),
